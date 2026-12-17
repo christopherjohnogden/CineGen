@@ -10,6 +10,7 @@ import {
   type HiggsfieldOutputKind,
   type HiggsfieldResult,
 } from './higgsfield.js';
+import { createPodControlHandlers, type PodParams } from '../../src/lib/runpod/management.mjs';
 import {
   getRunpodLtx25Status,
   runRunpodLtx25Job,
@@ -404,60 +405,6 @@ async function generateWithPod(
     throw new Error((err as Record<string, string>).detail || `Pod error ${res.status}`);
   }
   return await res.json() as Record<string, unknown>;
-}
-
-async function podAction(
-  runpodKey: string,
-  podId: string,
-  action: 'start' | 'stop',
-): Promise<Record<string, unknown>> {
-  const url = `https://api.runpod.io/graphql?api_key=${runpodKey}`;
-  const mutation = action === 'start'
-    ? `mutation { podResume(input: { podId: "${podId}" }) { id desiredStatus } }`
-    : `mutation { podStop(input: { podId: "${podId}" }) { id desiredStatus } }`;
-
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query: mutation }),
-  });
-  const data = await res.json() as Record<string, unknown>;
-  if ((data as { errors?: unknown }).errors) {
-    throw new Error(`RunPod pod ${action} failed: ${JSON.stringify((data as { errors: unknown }).errors)}`);
-  }
-  return data;
-}
-
-async function getPodStatus(
-  runpodKey: string,
-  podId: string,
-): Promise<{ status: string; ip: string | null; port: number | null }> {
-  const url = `https://api.runpod.io/graphql?api_key=${runpodKey}`;
-  const query = `{ pod(input: { podId: "${podId}" }) { id desiredStatus runtime { ports { ip isIpPublic privatePort publicPort type } } } }`;
-
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query }),
-  });
-  const data = await res.json() as {
-    data?: {
-      pod?: {
-        desiredStatus: string;
-        runtime?: { ports?: Array<{ ip: string; isIpPublic: boolean; privatePort: number; publicPort: number; type: string }> };
-      };
-    };
-  };
-
-  const pod = data.data?.pod;
-  if (!pod) throw new Error('Pod not found');
-
-  const httpPort = pod.runtime?.ports?.find((p) => p.privatePort === 8000 && p.isIpPublic);
-  return {
-    status: pod.desiredStatus,
-    ip: httpPort?.ip ?? null,
-    port: httpPort?.publicPort ?? null,
-  };
 }
 
 const LTX25_MAX_REFERENCE_BYTES = 14 * 1024 * 1024;
@@ -877,17 +824,10 @@ export function registerWorkflowHandlers(): void {
     return job;
   });
 
-  ipcMain.handle('pod:start', async (_event, params: { runpodKey: string; podId: string }) => {
-    return await podAction(params.runpodKey, params.podId, 'start');
-  });
-
-  ipcMain.handle('pod:stop', async (_event, params: { runpodKey: string; podId: string }) => {
-    return await podAction(params.runpodKey, params.podId, 'stop');
-  });
-
-  ipcMain.handle('pod:status', async (_event, params: { runpodKey: string; podId: string }) => {
-    return await getPodStatus(params.runpodKey, params.podId);
-  });
+  const pod = createPodControlHandlers();
+  ipcMain.handle('pod:start', (_event, params: PodParams) => pod.start(params));
+  ipcMain.handle('pod:stop', (_event, params: PodParams) => pod.stop(params));
+  ipcMain.handle('pod:status', (_event, params: PodParams) => pod.status(params));
 
   ipcMain.handle('pod:setup-ltx25', async (_event, params: {
     runpodKey: string;

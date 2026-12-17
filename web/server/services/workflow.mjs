@@ -16,11 +16,11 @@ import {
   validatePublicUrl,
   validateRoute,
 } from './_shared.mjs';
+import { createPodControlHandlers } from '../../../src/lib/runpod/management.mjs';
 import { createRunpodLtx25Handlers } from './runpod-ltx25.mjs';
 
 const KIE_BASE_URL = 'https://api.kie.ai/api/v1';
 const RUNPOD_SERVERLESS_URL = 'https://api.runpod.ai/v2';
-const RUNPOD_GRAPHQL_URL = 'https://api.runpod.io/graphql';
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const DEFAULT_DATA_ROOT = path.join(WEB_ROOT, '.data');
 const MAX_DIRECT_FAL_UPLOAD_BYTES = 90 * 1024 * 1024;
@@ -509,77 +509,6 @@ function createPodClient(options) {
       headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
       body: JSON.stringify({ input }),
     }, { provider: 'CineGen Pod', timeoutMs: requestTimeoutMs });
-  };
-}
-
-function createPodControlHandlers(options) {
-  const fetchImpl = options.fetchImpl;
-  const requestTimeoutMs = options.requestTimeoutMs;
-
-  async function graphql(paramsValue, operation) {
-    const params = requireRecord(paramsValue, 'RunPod pod parameters');
-    const runpodKey = requireSecret(params.runpodKey, 'RunPod API key');
-    const podId = requireString(params.podId, 'RunPod pod id', {
-      maxLength: 256,
-      pattern: /^[A-Za-z0-9][A-Za-z0-9_-]*$/,
-    });
-    const endpoint = new URL(RUNPOD_GRAPHQL_URL);
-    endpoint.searchParams.set('api_key', runpodKey);
-
-    let query;
-    if (operation === 'status') {
-      query = `{ pod(input: { podId: "${podId}" }) { id desiredStatus runtime { ports { ip isIpPublic privatePort publicPort type } } } }`;
-    } else if (operation === 'start') {
-      query = `mutation { podResume(input: { podId: "${podId}" }) { id desiredStatus } }`;
-    } else {
-      query = `mutation { podStop(input: { podId: "${podId}" }) { id desiredStatus } }`;
-    }
-
-    const result = await fetchJson(fetchImpl, endpoint, {
-      method: 'POST',
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query }),
-    }, { provider: 'RunPod', timeoutMs: requestTimeoutMs });
-    const resultRecord = requireRecord(result, 'RunPod response');
-    if (Array.isArray(resultRecord.errors) && resultRecord.errors.length > 0) {
-      throw new ServiceError(`RunPod pod ${operation} failed: ${JSON.stringify(resultRecord.errors).slice(0, 2_000)}`, {
-        code: 'PROVIDER_ERROR',
-        statusCode: 502,
-      });
-    }
-    return resultRecord;
-  }
-
-  return {
-    start: (params) => graphql(params, 'start'),
-    stop: (params) => graphql(params, 'stop'),
-    status: async (params) => {
-      const result = await graphql(params, 'status');
-      const pod = isPlainRecord(result.data) && isPlainRecord(result.data.pod)
-        ? result.data.pod
-        : undefined;
-      if (!pod) {
-        throw new ServiceError('RunPod pod was not found.', {
-          code: 'NOT_FOUND',
-          statusCode: 404,
-        });
-      }
-      const ports = isPlainRecord(pod.runtime) && Array.isArray(pod.runtime.ports)
-        ? pod.runtime.ports
-        : [];
-      const httpPort = ports.find((entry) => (
-        isPlainRecord(entry)
-        && Number(entry.privatePort) === 8000
-        && entry.isIpPublic === true
-      ));
-      return {
-        status: typeof pod.desiredStatus === 'string' ? pod.desiredStatus : 'UNKNOWN',
-        ip: isPlainRecord(httpPort) && typeof httpPort.ip === 'string' ? httpPort.ip : null,
-        port: isPlainRecord(httpPort) && Number.isFinite(Number(httpPort.publicPort))
-          ? Number(httpPort.publicPort)
-          : null,
-      };
-    },
   };
 }
 

@@ -1,12 +1,10 @@
+import { RUNPOD_REST_URL, runpodHeaders } from './management.mjs';
 import workflowTemplate from './ltx25-workflow.json' with { type: 'json' };
 import sdxlWorkflowTemplate from './sdxl-workflow.json' with { type: 'json' };
 import qwenImageEditWorkflowTemplate from './qwen-image-edit-workflow.json' with { type: 'json' };
 export const LTX25_WORKER_RELEASE = 'v5.9.0';
 export const LTX25_WORKER_COMMIT = '26a9e5b7b88db76d66c0480ce561f7e98d6a1b81';
 export const LTX25_WORKER_IMAGE = 'notrius/ltx-2.5-serverless:cu130@sha256:73d1621ef915ae6a149f2a32f6c317dfc89f12075ed4b3abd7df707420267205';
-const RUNPOD_REST_URL = 'https://rest.runpod.io/v1';
-const RUNPOD_REST_V2_URL = 'https://api.runpod.io/v2';
-const RUNPOD_GRAPHQL_URL = 'https://api.runpod.io/graphql';
 const POD_PORT = 8000;
 const POD_LOG_MAX_BYTES = 256 * 1024;
 const POD_LOG_MAX_WAIT_MS = 1800;
@@ -822,41 +820,38 @@ function requestTimeoutForUrl(url) {
         return RUNPOD_REQUEST_TIMEOUT_MS;
     }
 }
-function providerMessage(payload, fallback) {
+function providerMessage(payload, fallback, credential) {
     if (payload && typeof payload === 'object') {
-        const record = payload;
-        const direct = record.error ?? record.message ?? record.detail;
-        if (typeof direct === 'string' && direct.trim())
-            return direct.slice(0, 800);
-        if (Array.isArray(record.errors) && record.errors.length) {
-            return JSON.stringify(record.errors).slice(0, 800);
-        }
+        const direct = payload.error ?? payload.message ?? payload.detail;
+        const message = typeof direct === 'string' && direct.trim()
+            ? direct
+            : Array.isArray(payload.errors) && payload.errors.length ? JSON.stringify(payload.errors) : '';
+        if (message && !(credential && message.includes(credential))) return message.slice(0, 800);
     }
     return fallback;
 }
 async function request(fetchImpl, url, init, fallback, accepted = [200, 201, 202, 204], timeoutMs = requestTimeoutForUrl(url)) {
+    const management = url.startsWith(`${RUNPOD_REST_URL}/`);
     let exchange;
     try {
-        exchange = await responseWithDeadline(fetchImpl, url, init, timeoutMs);
+        exchange = await responseWithDeadline(fetchImpl, url, management ? { ...init, redirect: 'error' } : init, timeoutMs);
     }
     catch (error) {
         if (error instanceof RunpodRequestTimeoutError) {
             throw new RunpodLtx25Error(`${fallback} RunPod did not respond before the request timed out.`, 'PROVIDER_TIMEOUT', 504);
         }
-        throw new RunpodLtx25Error(error instanceof Error ? error.message : fallback, 'PROVIDER_UNREACHABLE', 502);
+        throw new RunpodLtx25Error(!management && error instanceof Error ? error.message : fallback, 'PROVIDER_UNREACHABLE', 502);
     }
     const { response: res, payload } = exchange;
     if (!accepted.includes(res.status)) {
-        throw new RunpodLtx25Error(providerMessage(payload, `${fallback} (${res.status})`), 'PROVIDER_ERROR', res.status);
+        const summary = `${fallback} (${res.status})`;
+        // Secret errors may echo submitted values. Never forward them to the renderer.
+        const message = management && url.includes('/account/secrets')
+            ? summary
+            : providerMessage(payload, summary, init.headers?.Authorization?.slice('Bearer '.length));
+        throw new RunpodLtx25Error(message, 'PROVIDER_ERROR', res.status);
     }
     return payload;
-}
-function runpodHeaders(runpodKey, json = false) {
-    return {
-        Authorization: `Bearer ${runpodKey}`,
-        Accept: 'application/json',
-        ...(json ? { 'Content-Type': 'application/json' } : {}),
-    };
 }
 
 function podLogLines(raw) {
@@ -887,13 +882,11 @@ async function readPodLogSnapshot(fetchImpl, runpodKey, podId) {
     const overall = setTimeout(() => controller.abort(), POD_LOG_MAX_WAIT_MS);
     let reader;
     try {
-        const endpoint = new URL(`${RUNPOD_REST_V2_URL}/pods/${encodeURIComponent(podId)}/logs`);
+        const endpoint = new URL(`${RUNPOD_REST_URL}/pods/${encodeURIComponent(podId)}/logs`);
         endpoint.searchParams.set('tail', '200');
         const response = await fetchImpl(endpoint.toString(), {
-            headers: {
-                Authorization: `Bearer ${runpodKey}`,
-                Accept: 'text/event-stream',
-            },
+            headers: { ...runpodHeaders(runpodKey), Accept: 'text/event-stream' },
+            redirect: 'error',
             signal: controller.signal,
         });
         if (!response.ok || !response.body?.getReader)
@@ -1084,31 +1077,21 @@ function logStartupProgress(lines) {
     return undefined;
 }
 async function createSecret(fetchImpl, runpodKey, name, value) {
-    const query = `mutation { secretCreate(input: { name: ${JSON.stringify(name)}, value: ${JSON.stringify(value)}, description: "Temporary CineGen LTX-2.5 session credential" }) { id name } }`;
-    const endpoint = new URL(RUNPOD_GRAPHQL_URL);
-    endpoint.searchParams.set('api_key', runpodKey);
-    const payload = await request(fetchImpl, endpoint.toString(), {
+    const created = await request(fetchImpl, `${RUNPOD_REST_URL}/account/secrets`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ query }),
+        headers: runpodHeaders(runpodKey, true),
+        body: JSON.stringify({ name, value, description: 'Temporary CineGen LTX-2.5 session credential' }),
     }, 'RunPod could not create the encrypted session secret.');
-    const errors = payload && Array.isArray(payload.errors) ? payload.errors : [];
-    const data = payload?.data;
-    const created = data?.secretCreate;
-    if (errors.length || typeof created?.id !== 'string') {
-        throw new RunpodLtx25Error(providerMessage(payload, 'RunPod could not create the encrypted session secret.'));
+    if (typeof created?.id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(created.id)) {
+        throw new RunpodLtx25Error('RunPod did not return a valid secret ID.');
     }
     return created.id;
 }
 async function deleteSecret(fetchImpl, runpodKey, secretId) {
-    const query = `mutation { secretDelete(id: ${JSON.stringify(secretId)}) }`;
-    const endpoint = new URL(RUNPOD_GRAPHQL_URL);
-    endpoint.searchParams.set('api_key', runpodKey);
-    await request(fetchImpl, endpoint.toString(), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ query }),
-    }, 'RunPod could not remove a temporary session secret.');
+    await request(fetchImpl, `${RUNPOD_REST_URL}/account/secrets/${secretId}`, {
+        method: 'DELETE',
+        headers: runpodHeaders(runpodKey),
+    }, 'RunPod could not remove a temporary session secret.', [200, 204, 404]);
 }
 function podUrl(podId) {
     return `https://${podId}-${POD_PORT}.proxy.runpod.net`;
@@ -1130,14 +1113,11 @@ function randomSuffix() {
 function normalizePod(payload) {
     const pod = payload && typeof payload === 'object' ? payload : {};
     const gpuRecord = pod.gpu && typeof pod.gpu === 'object' ? pod.gpu : undefined;
-    const cost = Number(pod.adjustedCostPerHr ?? pod.costPerHr);
     return {
         id: typeof pod.id === 'string' ? pod.id : '',
-        costPerHr: Number.isFinite(cost) ? cost : null,
-        gpu: typeof gpuRecord?.displayName === 'string'
-            ? gpuRecord.displayName
-            : typeof gpuRecord?.id === 'string' ? gpuRecord.id : null,
-        desiredStatus: typeof pod.desiredStatus === 'string' ? pod.desiredStatus : 'UNKNOWN',
+        costPerHr: Number.isFinite(pod.cost) ? pod.cost : null,
+        gpu: typeof gpuRecord?.id === 'string' ? gpuRecord.id : null,
+        status: typeof pod.status === 'string' ? pod.status : 'UNKNOWN',
     };
 }
 function gpuProfile(value) {
@@ -1170,6 +1150,32 @@ function sessionContainerDisk(profile, imageModels) {
         return Math.max(profile.containerDiskInGb, 160);
     return profile.containerDiskInGb;
 }
+async function createSessionPod(fetchImpl, runpodKey, profile, config) {
+    // v2 accepts one GPU type per request. Only fall back after a definitive
+    // placement rejection, never after a timeout or ambiguous server failure.
+    for (const [index, id] of profile.gpuTypeIds.entries()) {
+        try {
+            return await request(fetchImpl, `${RUNPOD_REST_URL}/pods`, {
+                method: 'POST',
+                headers: runpodHeaders(runpodKey, true),
+                body: JSON.stringify({
+                    ...config,
+                    gpu: {
+                        id,
+                        count: 1,
+                        allowedCudaVersions: ['13.0'],
+                        minRamPerGpu: profile.minRAMPerGPU,
+                        minVcpuCountPerGpu: profile.minVCPUPerGPU,
+                    },
+                }),
+            }, 'RunPod could not create the LTX-2.5 session Pod.');
+        }
+        catch (error) {
+            if (!(error instanceof RunpodLtx25Error) || ![400, 403].includes(error.statusCode)
+                || index === profile.gpuTypeIds.length - 1) throw error;
+        }
+    }
+}
 export async function setupRunpodLtx25(params, fetchImpl = fetch) {
     const runpodKey = required(params.runpodKey, 'RunPod API key');
     const huggingFaceToken = required(params.huggingFaceToken, 'Hugging Face read token');
@@ -1186,41 +1192,27 @@ export async function setupRunpodLtx25(params, fetchImpl = fetch) {
     try {
         secretIds.push(await createSecret(fetchImpl, runpodKey, hfSecretName, huggingFaceToken));
         secretIds.push(await createSecret(fetchImpl, runpodKey, authSecretName, podAuthToken));
-        const payload = await request(fetchImpl, `${RUNPOD_REST_URL}/pods`, {
-            method: 'POST',
-            headers: runpodHeaders(runpodKey, true),
-            body: JSON.stringify({
-                name: `CineGen LTX-2.5 Session ${suffix}`,
-                cloudType: 'SECURE',
-                computeType: 'GPU',
-                imageName: LTX25_WORKER_IMAGE,
-                gpuTypeIds: [...selectedGpuProfile.config.gpuTypeIds],
-                gpuTypePriority: 'custom',
-                gpuCount: 1,
-                allowedCudaVersions: ['13.0'],
-                containerDiskInGb: sessionContainerDisk(selectedGpuProfile.config, imageModels),
-                volumeInGb: 0,
-                ports: [`${POD_PORT}/http`],
-                supportPublicIp: true,
-                interruptible: false,
-                minRAMPerGPU: selectedGpuProfile.config.minRAMPerGPU,
-                minVCPUPerGPU: selectedGpuProfile.config.minVCPUPerGPU,
-                dockerEntrypoint: [],
-                dockerStartCmd: ['bash', '-lc', SESSION_GATEWAY],
-                env: {
-                    RUN_MODE: 'local-api',
-                    PERSIST_WORKSPACE: 'false',
-                    LTX_FRONTEND_ENABLED: 'false',
-                    COMFY_LOG_LEVEL: 'INFO',
-                    LTX25_PRELOAD_VARIANT: 'distilled-int8',
-                    LTX25_PRELOAD_PROMPT_ENHANCER: 'true',
-                    CINEGEN_IMAGE_MODELS: imageModels.join(','),
-                    CINEGEN_GPU_PROFILE: selectedGpuProfile.name,
-                    HUGGINGFACE_ACCESS_TOKEN: `{{ RUNPOD_SECRET_${hfSecretName} }}`,
-                    CINEGEN_POD_TOKEN: `{{ RUNPOD_SECRET_${authSecretName} }}`,
-                },
-            }),
-        }, 'RunPod could not create the LTX-2.5 session Pod.');
+        const payload = await createSessionPod(fetchImpl, runpodKey, selectedGpuProfile.config, {
+            name: `CineGen LTX-2.5 Session ${suffix}`,
+            cloud: 'SECURE',
+            image: LTX25_WORKER_IMAGE,
+            disk: sessionContainerDisk(selectedGpuProfile.config, imageModels),
+            ports: [`${POD_PORT}/http`],
+            entrypoint: [],
+            cmd: ['bash', '-lc', SESSION_GATEWAY],
+            env: {
+                RUN_MODE: 'local-api',
+                PERSIST_WORKSPACE: 'false',
+                LTX_FRONTEND_ENABLED: 'false',
+                COMFY_LOG_LEVEL: 'INFO',
+                LTX25_PRELOAD_VARIANT: 'distilled-int8',
+                LTX25_PRELOAD_PROMPT_ENHANCER: 'true',
+                CINEGEN_IMAGE_MODELS: imageModels.join(','),
+                CINEGEN_GPU_PROFILE: selectedGpuProfile.name,
+                HUGGINGFACE_ACCESS_TOKEN: `{{ RUNPOD_SECRET_${hfSecretName} }}`,
+                CINEGEN_POD_TOKEN: `{{ RUNPOD_SECRET_${authSecretName} }}`,
+            },
+        });
         const pod = normalizePod(payload);
         if (!pod.id)
             throw new RunpodLtx25Error('RunPod created a Pod without returning its ID.');
@@ -1247,24 +1239,21 @@ export async function getRunpodLtx25Status(params, fetchImpl = fetch) {
     const runpodKey = required(params.runpodKey, 'RunPod API key');
     const podAuthToken = required(params.podAuthToken, 'RunPod session token');
     const target = validatePodUrl(params.podUrl, params.podId);
-    let podPayload;
-    try {
-        podPayload = await request(fetchImpl, `${RUNPOD_REST_URL}/pods/${target.podId}`, {
-            headers: runpodHeaders(runpodKey),
-        }, 'RunPod could not read the LTX-2.5 session.');
-    }
-    catch (error) {
-        if (error instanceof RunpodLtx25Error && error.statusCode === 404) {
-            return {
-                status: 'ended', phase: 'ended', podId: target.podId, podUrl: target.url,
-                message: 'This LTX-2.5 session has ended.', costPerHr: null, gpu: null,
-            };
-        }
+    const podPayload = await request(fetchImpl, `${RUNPOD_REST_URL}/pods/${target.podId}`, {
+        headers: runpodHeaders(runpodKey),
+    }, 'RunPod could not read the LTX-2.5 session.').catch((error) => {
+        if (error instanceof RunpodLtx25Error && error.statusCode === 404) return { status: 'TERMINATED' };
         throw error;
-    }
+    });
     const pod = normalizePod(podPayload);
+    if (pod.status === 'TERMINATED') {
+        return {
+            status: 'ended', phase: 'ended', podId: target.podId, podUrl: target.url,
+            message: 'This LTX-2.5 session has ended.', costPerHr: null, gpu: null,
+        };
+    }
     let healthObservation;
-    if (pod.desiredStatus === 'RUNNING') {
+    if (pod.status === 'RUNNING') {
         try {
             const { response: health, payload: body } = await responseWithDeadline(fetchImpl, `${target.url}/health`, {
                 headers: { Authorization: `Bearer ${podAuthToken}`, Accept: 'application/json' },
@@ -1330,10 +1319,17 @@ export async function getRunpodLtx25Status(params, fetchImpl = fetch) {
             costPerHr: pod.costPerHr, gpu: pod.gpu,
         };
     }
-    if (pod.desiredStatus !== 'RUNNING') {
+    if (pod.status === 'PROVISIONING' || pod.status === 'STARTING') {
+        return {
+            status: 'downloading', phase: 'downloading', podId: target.podId, podUrl: target.url,
+            message: logStartupProgress(logLines) ?? 'RunPod is starting the LTX-2.5 session.',
+            costPerHr: pod.costPerHr, gpu: pod.gpu,
+        };
+    }
+    if (pod.status !== 'RUNNING') {
         return {
             status: 'error', phase: 'error', podId: target.podId, podUrl: target.url,
-            message: `RunPod reports the session as ${pod.desiredStatus.toLowerCase()}.`,
+            message: `RunPod reports the session as ${pod.status.toLowerCase()}.`,
             costPerHr: pod.costPerHr, gpu: pod.gpu,
         };
     }
