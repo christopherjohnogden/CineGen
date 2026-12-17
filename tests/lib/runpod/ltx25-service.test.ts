@@ -8,10 +8,11 @@ import {
   runRunpodLtx25Job,
   runRunpodSessionImageJob,
   setupRunpodLtx25,
+  terminateRunpodLtx25,
 } from '@/lib/runpod/ltx25-service';
 
-const RUNPOD_GRAPHQL_URL = 'https://api.runpod.io/graphql';
-const RUNPOD_PODS_URL = 'https://rest.runpod.io/v1/pods';
+const RUNPOD_SECRETS_URL = 'https://api.runpod.io/v2/account/secrets';
+const RUNPOD_PODS_URL = 'https://api.runpod.io/v2/pods';
 const RUNPOD_POD_LOGS_URL = 'https://api.runpod.io/v2/pods/pod-123/logs';
 const EXPECTED_LTX25_IMAGE = 'notrius/ltx-2.5-serverless:cu130@sha256:73d1621ef915ae6a149f2a32f6c317dfc89f12075ed4b3abd7df707420267205';
 
@@ -42,18 +43,15 @@ describe('shared RunPod LTX-2.5 service', () => {
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       calls.push({ url, init });
-      if (url.startsWith(RUNPOD_GRAPHQL_URL)) {
-        secretNumber += 1;
-        return jsonResponse({
-          data: { secretCreate: { id: `secret-${secretNumber}`, name: `secret-${secretNumber}` } },
-        });
+      if (url === RUNPOD_SECRETS_URL) {
+        return jsonResponse({ id: `secret-${++secretNumber}` }, 201);
       }
       if (url === RUNPOD_PODS_URL) {
         return jsonResponse({
           id: 'pod-123',
-          desiredStatus: 'RUNNING',
-          adjustedCostPerHr: 1.25,
-          gpu: { displayName: 'NVIDIA RTX PRO 6000 Blackwell Server Edition' },
+          status: 'RUNNING',
+          cost: 1.25,
+          gpu: { id: 'NVIDIA RTX PRO 6000 Blackwell Server Edition' },
         });
       }
       throw new Error(`Unexpected request: ${url}`);
@@ -64,41 +62,45 @@ describe('shared RunPod LTX-2.5 service', () => {
       huggingFaceToken: 'hf_testToken123',
     }, fetchImpl);
 
-    const podCall = calls.find(({ url }) => url === RUNPOD_PODS_URL);
-    expect(podCall).toBeDefined();
-    expect(podCall?.init?.headers).toMatchObject({
-      Authorization: 'Bearer rp_test_key',
-      'Content-Type': 'application/json',
-    });
-    const podBody = requestBody(podCall?.init);
+    expect(calls.map(({ url }) => url)).toEqual([RUNPOD_SECRETS_URL, RUNPOD_SECRETS_URL, RUNPOD_PODS_URL]);
+    for (const { init } of calls) {
+      expect(init?.method).toBe('POST');
+      expect(init?.headers).toMatchObject({
+        Authorization: 'Bearer rp_test_key',
+        'Content-Type': 'application/json',
+      });
+      expect(init?.body).not.toContain('rp_test_key');
+    }
+    const hfSecret = requestBody(calls[0].init);
+    const sessionSecret = requestBody(calls[1].init);
+    expect(hfSecret).toMatchObject({ name: expect.stringMatching(/^cinegen_ltx25_hf_/), value: 'hf_testToken123' });
+    expect(sessionSecret).toMatchObject({ name: expect.stringMatching(/^cinegen_ltx25_session_/), value: result.podAuthToken });
+    const podBody = requestBody(calls[2].init);
     expect(LTX25_WORKER_IMAGE).toBe(EXPECTED_LTX25_IMAGE);
     expect(podBody).toMatchObject({
-      cloudType: 'SECURE',
-      computeType: 'GPU',
-      imageName: LTX25_WORKER_IMAGE,
-      gpuCount: 1,
-      containerDiskInGb: 120,
-      volumeInGb: 0,
+      cloud: 'SECURE',
+      image: LTX25_WORKER_IMAGE,
+      gpu: {
+        id: 'NVIDIA RTX PRO 6000 Blackwell Server Edition',
+        count: 1,
+        allowedCudaVersions: ['13.0'],
+        minRamPerGpu: 64,
+        minVcpuCountPerGpu: 8,
+      },
+      disk: 120,
       ports: ['8000/http'],
-      supportPublicIp: true,
-      interruptible: false,
-      dockerEntrypoint: [],
-      gpuTypePriority: 'custom',
-      minRAMPerGPU: 64,
-      minVCPUPerGPU: 8,
+      entrypoint: [],
     });
-    expect(podBody.gpuTypeIds).toEqual(expect.arrayContaining([
-      'NVIDIA RTX PRO 6000 Blackwell Server Edition',
-    ]));
+    expect(podBody).not.toHaveProperty('mounts');
     expect(podBody.env).toMatchObject({
       RUN_MODE: 'local-api',
       PERSIST_WORKSPACE: 'false',
       CINEGEN_GPU_PROFILE: 'balanced',
-      HUGGINGFACE_ACCESS_TOKEN: expect.stringMatching(/^\{\{ RUNPOD_SECRET_cinegen_ltx25_hf_/),
-      CINEGEN_POD_TOKEN: expect.stringMatching(/^\{\{ RUNPOD_SECRET_cinegen_ltx25_session_/),
+      HUGGINGFACE_ACCESS_TOKEN: `{{ RUNPOD_SECRET_${hfSecret.name} }}`,
+      CINEGEN_POD_TOKEN: `{{ RUNPOD_SECRET_${sessionSecret.name} }}`,
     });
 
-    const startCommand = (podBody.dockerStartCmd as string[])[2];
+    const startCommand = (podBody.cmd as string[])[2];
     expect(startCommand).toContain('self.headers.get("Authorization") == "Bearer " + TOKEN');
     expect(startCommand).toContain('COMFY = "http://127.0.0.1:8188"');
     expect(startCommand).toContain('json_request(COMFY + "/prompt", {"prompt": workflow}');
@@ -125,7 +127,7 @@ describe('shared RunPod LTX-2.5 service', () => {
     expect(startCommand).not.toContain('hf_testToken123');
     expect(startCommand).not.toContain('rp_test_key');
     expect(JSON.stringify(podBody)).not.toContain('hf_testToken123');
-    expect(JSON.stringify(podBody)).not.toContain('rp_test_key');
+    expect(JSON.stringify(podBody)).not.toContain(result.podAuthToken);
 
     expect(result).toMatchObject({
       podId: 'pod-123',
@@ -151,18 +153,16 @@ describe('shared RunPod LTX-2.5 service', () => {
     minVCPUPerGPU,
   ) => {
     let secretNumber = 0;
-    let podBody: Record<string, unknown> | undefined;
+    const podBodies: Record<string, unknown>[] = [];
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.startsWith(RUNPOD_GRAPHQL_URL)) {
-        secretNumber += 1;
-        return jsonResponse({
-          data: { secretCreate: { id: `secret-${secretNumber}`, name: `secret-${secretNumber}` } },
-        });
+      if (url === RUNPOD_SECRETS_URL) {
+        return jsonResponse({ id: `secret-${++secretNumber}` }, 201);
       }
       if (url === RUNPOD_PODS_URL) {
-        podBody = requestBody(init);
-        return jsonResponse({ id: 'pod-123', desiredStatus: 'RUNNING' });
+        podBodies.push(requestBody(init));
+        if (podBodies.length < gpuTypeIds.length) return jsonResponse({ detail: 'No capacity' }, 400);
+        return jsonResponse({ id: 'pod-123', status: 'PROVISIONING' }, 201);
       }
       throw new Error(`Unexpected request: ${url}`);
     }) as unknown as typeof fetch;
@@ -174,13 +174,11 @@ describe('shared RunPod LTX-2.5 service', () => {
     }, fetchImpl);
 
     expect(result.gpuProfile).toBe(gpuProfile);
-    expect(podBody).toMatchObject({
-      gpuTypeIds: [...gpuTypeIds],
-      gpuTypePriority: 'custom',
-      containerDiskInGb,
-      minRAMPerGPU,
-      minVCPUPerGPU,
-    });
+    expect(podBodies).toMatchObject(gpuTypeIds.map((id) => ({
+      gpu: { id, count: 1, minRamPerGpu: minRAMPerGPU, minVcpuCountPerGpu: minVCPUPerGPU },
+      disk: containerDiskInGb,
+    })));
+    expect(secretNumber).toBe(2);
     expect(LTX25_GPU_PROFILES[gpuProfile]).toMatchObject({
       gpuTypeIds,
       containerDiskInGb,
@@ -204,34 +202,85 @@ describe('shared RunPod LTX-2.5 service', () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it('removes both temporary secrets when Pod creation fails', async () => {
-    const queries: string[] = [];
-    let created = 0;
-    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.startsWith(RUNPOD_GRAPHQL_URL)) {
-        const query = String(requestBody(init).query);
-        queries.push(query);
-        if (query.includes('secretCreate')) {
-          created += 1;
-          return jsonResponse({ data: { secretCreate: { id: `secret-${created}`, name: `secret-${created}` } } });
-        }
-        if (query.includes('secretDelete')) return jsonResponse({ data: { secretDelete: true } });
-      }
-      if (url === RUNPOD_PODS_URL) return jsonResponse({ error: 'No secure GPU is currently available.' }, 503);
-      throw new Error(`Unexpected request: ${url}`);
-    }) as unknown as typeof fetch;
+  it.each([
+    [503, 'No secure GPU is currently available.', 'No secure GPU is currently available.'],
+    [401, 'Invalid key rp_test_key', 'RunPod could not create the LTX-2.5 session Pod. (401)'],
+  ] as const)('removes both temporary secrets without retrying a failed Pod request (HTTP %s)', async (status, detail, message) => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ id: 'secret-1' }, 201))
+      .mockResolvedValueOnce(jsonResponse({ id: 'secret-2' }, 201))
+      .mockResolvedValueOnce(jsonResponse({ detail }, status))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
 
     await expect(setupRunpodLtx25({
       runpodKey: 'rp_test_key',
       huggingFaceToken: 'hf_testToken123',
-    }, fetchImpl)).rejects.toThrow('No secure GPU is currently available.');
+    }, fetchImpl)).rejects.toMatchObject({ message, statusCode: status });
 
-    expect(queries.filter((query) => query.includes('secretDelete'))).toEqual(expect.arrayContaining([
-      expect.stringContaining('secret-1'),
-      expect.stringContaining('secret-2'),
-    ]));
-    expect(queries.filter((query) => query.includes('secretDelete'))).toHaveLength(2);
+    expect(fetchImpl.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+      [RUNPOD_SECRETS_URL, 'POST'],
+      [RUNPOD_SECRETS_URL, 'POST'],
+      [RUNPOD_PODS_URL, 'POST'],
+      [`${RUNPOD_SECRETS_URL}/secret-1`, 'DELETE'],
+      [`${RUNPOD_SECRETS_URL}/secret-2`, 'DELETE'],
+    ]);
+    for (const [, init] of fetchImpl.mock.calls) {
+      expect(init?.headers).toMatchObject({ Authorization: 'Bearer rp_test_key' });
+    }
+  });
+
+  it('cleans up the first secret and suppresses echoed credentials if the second secret fails', async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ id: 'secret-1' }, 201))
+      .mockResolvedValueOnce(jsonResponse({ detail: 'rp_test_key hf_testToken123' }, 403))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(setupRunpodLtx25({
+      runpodKey: 'rp_test_key',
+      huggingFaceToken: 'hf_testToken123',
+    }, fetchImpl)).rejects.toMatchObject({
+      message: 'RunPod could not create the encrypted session secret. (403)',
+      statusCode: 403,
+    });
+    expect(fetchImpl).toHaveBeenLastCalledWith(`${RUNPOD_SECRETS_URL}/secret-1`, expect.objectContaining({ method: 'DELETE' }));
+  });
+
+  it('treats already removed resources as cleaned up and warns if secret deletion fails', async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockResolvedValueOnce(new Response(null, { status: 403 }));
+    await expect(terminateRunpodLtx25({
+      runpodKey: 'rp_test_key', podId: 'pod-123', secretIds: ['first', 'second'],
+    }, fetchImpl)).resolves.toMatchObject({ ok: true, warning: expect.stringContaining('secret') });
+    expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([
+      `${RUNPOD_PODS_URL}/pod-123`, `${RUNPOD_SECRETS_URL}/first`, `${RUNPOD_SECRETS_URL}/second`,
+    ]);
+    for (const [, init] of fetchImpl.mock.calls) {
+      expect(init?.method).toBe('DELETE');
+      expect(init?.headers).toMatchObject({ Authorization: 'Bearer rp_test_key' });
+      expect(init?.body).toBeUndefined();
+    }
+  });
+
+  it.each([
+    ['PROVISIONING', 'downloading'],
+    ['STARTING', 'downloading'],
+    ['ERROR', 'error'],
+    ['TERMINATED', 'ended'],
+  ])('handles v2 %s without contacting the session gateway', async (status, expected) => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ id: 'pod-123', status }))
+      .mockResolvedValueOnce(logResponse([]));
+    const result = await getRunpodLtx25Status({
+      runpodKey: 'rp_test_key', podId: 'pod-123', podUrl: 'https://pod-123-8000.proxy.runpod.net',
+      podAuthToken: 'pod-session-token',
+    }, fetchImpl);
+    expect(result.status).toBe(expected);
+    expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([
+      `${RUNPOD_PODS_URL}/pod-123`,
+      ...(status === 'TERMINATED' ? [] : [`${RUNPOD_POD_LOGS_URL}?tail=200`]),
+    ]);
   });
 
   it('deletes a failed Pod and its temporary secrets after a fatal image-pull log', async () => {
@@ -243,9 +292,9 @@ describe('shared RunPod LTX-2.5 service', () => {
       if (url === `${RUNPOD_PODS_URL}/pod-123` && init?.method !== 'DELETE') {
         return jsonResponse({
           id: 'pod-123',
-          desiredStatus: 'RUNNING',
-          adjustedCostPerHr: 1.25,
-          gpu: { displayName: 'NVIDIA RTX PRO 6000 Blackwell Server Edition' },
+          status: 'RUNNING',
+          cost: 1.25,
+          gpu: { id: 'NVIDIA RTX PRO 6000 Blackwell Server Edition' },
         });
       }
       if (url === 'https://pod-123-8000.proxy.runpod.net/health') {
@@ -260,11 +309,9 @@ describe('shared RunPod LTX-2.5 service', () => {
       if (url === `${RUNPOD_PODS_URL}/pod-123` && init?.method === 'DELETE') {
         return new Response(null, { status: 204 });
       }
-      if (url.startsWith(RUNPOD_GRAPHQL_URL)) {
-        const query = String(requestBody(init).query);
-        const match = /secretDelete\(id: "([^"]+)"\)/.exec(query);
-        if (match) deletedSecrets.push(match[1]);
-        return jsonResponse({ data: { secretDelete: true } });
+      if (url.startsWith(`${RUNPOD_SECRETS_URL}/`) && init?.method === 'DELETE') {
+        deletedSecrets.push(url.slice(RUNPOD_SECRETS_URL.length + 1));
+        return new Response(null, { status: 204 });
       }
       throw new Error(`Unexpected request: ${url}`);
     }) as unknown as typeof fetch;
@@ -300,7 +347,7 @@ describe('shared RunPod LTX-2.5 service', () => {
       const url = String(input);
       calls.push({ url, init });
       if (url === `${RUNPOD_PODS_URL}/pod-123`) {
-        return jsonResponse({ id: 'pod-123', desiredStatus: 'RUNNING', adjustedCostPerHr: 1.25 });
+        return jsonResponse({ id: 'pod-123', status: 'RUNNING', cost: 1.25 });
       }
       if (url === 'https://pod-123-8000.proxy.runpod.net/health') {
         return jsonResponse({ ready: false }, 503);
@@ -332,14 +379,14 @@ describe('shared RunPod LTX-2.5 service', () => {
     });
     expect(result.message).not.toContain('CUDA kernels');
     expect(calls.some(({ init }) => init?.method === 'DELETE')).toBe(false);
-    expect(calls.some(({ url }) => url.startsWith(RUNPOD_GRAPHQL_URL))).toBe(false);
+    expect(calls.some(({ url }) => url.startsWith(RUNPOD_SECRETS_URL))).toBe(false);
   });
 
   it('uses structured 503 health details as safe image-model download progress', async () => {
     const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === `${RUNPOD_PODS_URL}/pod-123`) {
-        return jsonResponse({ id: 'pod-123', desiredStatus: 'RUNNING', adjustedCostPerHr: 1.25 });
+        return jsonResponse({ id: 'pod-123', status: 'RUNNING', cost: 1.25 });
       }
       if (url.endsWith('/health')) {
         return jsonResponse({
@@ -372,7 +419,7 @@ describe('shared RunPod LTX-2.5 service', () => {
     const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === `${RUNPOD_PODS_URL}/pod-123`) {
-        return jsonResponse({ id: 'pod-123', desiredStatus: 'RUNNING', adjustedCostPerHr: 1.25 });
+        return jsonResponse({ id: 'pod-123', status: 'RUNNING', cost: 1.25 });
       }
       if (url.endsWith('/health')) {
         return jsonResponse({ error: 'upstream detail must not leak', phase: 'loading-ltx' }, status);
@@ -400,7 +447,7 @@ describe('shared RunPod LTX-2.5 service', () => {
       const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (url === `${RUNPOD_PODS_URL}/pod-123`) {
-          return jsonResponse({ id: 'pod-123', desiredStatus: 'RUNNING', adjustedCostPerHr: 1.25 });
+          return jsonResponse({ id: 'pod-123', status: 'RUNNING', cost: 1.25 });
         }
         if (url.endsWith('/health')) {
           healthSignal = init?.signal ?? undefined;
@@ -465,7 +512,7 @@ describe('shared RunPod LTX-2.5 service', () => {
       const url = String(input);
       calls.push({ url, init });
       if (url === `${RUNPOD_PODS_URL}/pod-123`) {
-        return jsonResponse({ id: 'pod-123', desiredStatus: 'RUNNING', adjustedCostPerHr: 1.25 });
+        return jsonResponse({ id: 'pod-123', status: 'RUNNING', cost: 1.25 });
       }
       if (url.endsWith('/health')) return jsonResponse({ error: 'Unauthorized' }, 401);
       throw new Error(`Unexpected request: ${url}`);
@@ -499,7 +546,7 @@ describe('shared RunPod LTX-2.5 service', () => {
       const url = String(input);
       calls.push({ url, init });
       if (url === `${RUNPOD_PODS_URL}/pod-123`) {
-        return jsonResponse({ id: 'pod-123', desiredStatus: 'RUNNING', adjustedCostPerHr: 1.25 });
+        return jsonResponse({ id: 'pod-123', status: 'RUNNING', cost: 1.25 });
       }
       if (url.endsWith('/health')) return jsonResponse({ ready: false, phase: 'loading-ltx' }, 503);
       if (url.startsWith(RUNPOD_POD_LOGS_URL)) {
@@ -525,7 +572,7 @@ describe('shared RunPod LTX-2.5 service', () => {
     expect(result.message).toContain('billing');
     expect(result.message).not.toContain(fatalLine);
     expect(calls.some(({ init }) => init?.method === 'DELETE')).toBe(false);
-    expect(calls.some(({ url }) => url.startsWith(RUNPOD_GRAPHQL_URL))).toBe(false);
+    expect(calls.some(({ url }) => url.startsWith(RUNPOD_SECRETS_URL))).toBe(false);
   });
 
   it('marks a running legacy gateway as needing a session update without deleting it', async () => {
@@ -536,9 +583,9 @@ describe('shared RunPod LTX-2.5 service', () => {
       if (url === `${RUNPOD_PODS_URL}/pod-123`) {
         return jsonResponse({
           id: 'pod-123',
-          desiredStatus: 'RUNNING',
-          adjustedCostPerHr: 1.25,
-          gpu: { displayName: 'NVIDIA RTX PRO 6000 Blackwell Server Edition' },
+          status: 'RUNNING',
+          cost: 1.25,
+          gpu: { id: 'NVIDIA RTX PRO 6000 Blackwell Server Edition' },
         });
       }
       if (url === 'https://pod-123-8000.proxy.runpod.net/health') {
@@ -575,7 +622,7 @@ describe('shared RunPod LTX-2.5 service', () => {
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === `${RUNPOD_PODS_URL}/pod-123` && init?.method !== 'DELETE') {
-        return jsonResponse({ id: 'pod-123', desiredStatus: 'RUNNING', adjustedCostPerHr: 1.25 });
+        return jsonResponse({ id: 'pod-123', status: 'RUNNING', cost: 1.25 });
       }
       if (url === 'https://pod-123-8000.proxy.runpod.net/health') {
         return jsonResponse({ ready: false }, 503);
@@ -607,7 +654,7 @@ describe('shared RunPod LTX-2.5 service', () => {
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === `${RUNPOD_PODS_URL}/pod-123` && init?.method !== 'DELETE') {
-        return jsonResponse({ id: 'pod-123', desiredStatus: 'RUNNING', adjustedCostPerHr: 1.25 });
+        return jsonResponse({ id: 'pod-123', status: 'RUNNING', cost: 1.25 });
       }
       if (url === 'https://pod-123-8000.proxy.runpod.net/health') {
         return jsonResponse({ ready: false }, 503);
@@ -1318,13 +1365,12 @@ describe('shared RunPod LTX-2.5 service', () => {
     let podBody: Record<string, unknown> | undefined;
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.startsWith(RUNPOD_GRAPHQL_URL)) {
-        secretNumber += 1;
-        return jsonResponse({ data: { secretCreate: { id: `secret-${secretNumber}`, name: `secret-${secretNumber}` } } });
+      if (url === RUNPOD_SECRETS_URL) {
+        return jsonResponse({ id: `secret-${++secretNumber}` }, 201);
       }
       if (url === RUNPOD_PODS_URL) {
         podBody = requestBody(init);
-        return jsonResponse({ id: 'pod-123', desiredStatus: 'RUNNING' });
+        return jsonResponse({ id: 'pod-123', status: 'RUNNING' });
       }
       throw new Error(`Unexpected request: ${url}`);
     }) as unknown as typeof fetch;
@@ -1337,11 +1383,10 @@ describe('shared RunPod LTX-2.5 service', () => {
     }, fetchImpl);
 
     expect(podBody).toMatchObject({
-      containerDiskInGb: 200,
-      volumeInGb: 0,
+      disk: 200,
       env: { CINEGEN_IMAGE_MODELS: 'sdxl,qwen-image-edit', CINEGEN_GPU_PROFILE: 'economy' },
     });
-    const startCommand = (podBody?.dockerStartCmd as string[])[2];
+    const startCommand = (podBody?.cmd as string[])[2];
     expect(startCommand).toContain('stabilityai/stable-diffusion-xl-base-1.0/resolve/main/sd_xl_base_1.0.safetensors');
     expect(startCommand).toContain('qwen_image_edit_2511_int8_convrot.safetensors');
     expect(startCommand).toContain('qwen_2.5_vl_7b_fp8_scaled.safetensors');

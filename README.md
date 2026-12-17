@@ -273,12 +273,14 @@ CineGen does **not** ship with any API keys. Keys and account connections are co
 |----------|----------------|-------------------|
 | [fal.ai](https://fal.ai) | Image generation (FLUX, SDXL, SD3), video generation (Kling, LTX, MiniMax, Sora), audio, cloud transcription | [fal.ai/dashboard](https://fal.ai/dashboard/keys) |
 | [kie.ai](https://kie.ai) | Runway Gen-4, Veo 3.1, Flux 2 Pro, GPT-4o Image, Wan 2.6, Suno Music | [kie.ai](https://kie.ai) |
-| [RunPod](https://runpod.io) | GPU cloud for custom model endpoints | [runpod.io/console](https://www.runpod.io/console/user/settings) |
+| [RunPod](https://runpod.io) | GPU pods, LTX-2.5 sessions, and custom model endpoints | [RunPod credentials](https://docs.runpod.io/get-started/credentials) |
 | [Ollama](https://ollama.com) | Local LLM inference (no key needed — just install and run) | [ollama.com/download](https://ollama.com/download) |
 | [Topview MCP](https://www.topview.ai/mcp) | Default Director video generation with live model selection, element references, and results saved to a Topview board | Connect your Topview account in CineGen Settings |
 | [Artlist MCP](https://artlist.io/mcp) | Director video generation using Artlist AI credits and element reference stills | Connect your Artlist account in CineGen Settings; hosted web needs an HTTPS client-metadata URL or Artlist-issued client ID |
 
 Open the app and go to **Settings** to connect an account or add the keys you want to use. Everything else still works without unconfigured providers.
+
+**RunPod security update.** Earlier builds included the RunPod API key in request URLs when controlling pods or managing temporary session secrets. Those URLs may appear in request logs. If you used either feature, update CineGen, [create a replacement key](https://docs.runpod.io/get-started/credentials#create-an-api-key), update Settings and any other apps using the key, then [revoke the old key](https://docs.runpod.io/get-started/credentials#delete-an-api-key). CineGen now sends the key in the authorization header for [RunPod REST v2](https://docs.runpod.io/api-reference-v2/migrate-from-v1).
 
 ---
 

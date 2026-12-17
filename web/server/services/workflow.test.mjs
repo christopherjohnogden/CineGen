@@ -325,7 +325,27 @@ test('workflow validation blocks unsafe models, URLs, local paths, and desktop-o
   );
 });
 
-test('pod control validates identifiers before building GraphQL', async () => {
+test('pod control uses the v2 actions and status endpoints with header-only authentication', async () => {
+  const fake = scriptedFetch([
+    { id: 'pod-1', status: 'STARTING' },
+    { id: 'pod-1', status: 'STARTING', runtime: null },
+    { id: 'pod-1', status: 'EXITED' },
+  ]);
+  const { podHandlers } = createWorkflowServices({ fetchImpl: fake.fetch });
+  const params = { runpodKey: 'rp_test_key', podId: 'pod-1' };
+  await podHandlers.start(params);
+  assert.deepEqual(await podHandlers.status(params), { status: 'STARTING', ip: null, port: null });
+  await podHandlers.stop(params);
+  const url = 'https://api.runpod.io/v2/pods/pod-1';
+  assert.deepEqual(fake.calls.map(({ url, init }) => [url, init.method, init.body]), [
+    [`${url}/action`, 'POST', JSON.stringify({ action: 'start' })],
+    [url, 'GET', undefined],
+    [`${url}/action`, 'POST', JSON.stringify({ action: 'stop' })],
+  ]);
+  for (const { init } of fake.calls) assert.equal(init.headers.Authorization, 'Bearer rp_test_key');
+});
+
+test('pod control validates identifiers before sending requests', async () => {
   const { podHandlers } = createWorkflowServices({
     fetchImpl: async () => { throw new Error('fetch should not run'); },
   });
